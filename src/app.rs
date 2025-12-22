@@ -3,7 +3,7 @@ use iced::{Element, Length, Result as IcedResult, Task, Subscription};
 use iced::widget::svg::Handle as SvgHandle;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,10 +19,15 @@ use symphonia::core::codecs::DecoderOptions as SymDecoderOptions;
 use symphonia::default::get_codecs as sym_get_codecs;
 
 pub fn run() -> IcedResult {
-    iced::application("Rust Audio Player", update, view)
+    iced::application(AudioPlayer::default, update, view)
+        .title(title)
         .subscription(subscription)
         .theme(app_theme)
         .run()
+}
+
+fn title(_state: &AudioPlayer) -> String {
+    String::from("Rust Audio Player")
 }
 
 fn app_theme(state: &AudioPlayer) -> iced::Theme {
@@ -59,6 +64,10 @@ enum Message {
     ToggleEq,
     EqBandChanged(usize, f32),
     EqClose,
+
+    // Playback modes
+    ToggleShuffle,
+    ToggleRepeat,
 }
 
 struct AudioFile {
@@ -278,10 +287,20 @@ struct AudioPlayer {
     // EQ UI state and bands (gain in dB)
     eq_visible: bool,
     eq_gains_db: [f32; 10],
+
+    // Playback mode state
+    shuffle: bool,
+    repeat: bool,
+    shuffle_counter: u64,
 }
 
 impl Default for AudioPlayer {
     fn default() -> Self {
+        let shuffle_counter = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+
         // Start with defaults, then try loading persisted config
         let mut me = Self {
             folder: None,
@@ -298,6 +317,10 @@ impl Default for AudioPlayer {
             dark_mode: false,
             eq_visible: false,
             eq_gains_db: [0.0; 10],
+
+            shuffle: false,
+            repeat: false,
+            shuffle_counter,
         };
         if let Some(cfg) = load_config() {
             me.dark_mode = cfg.dark_mode;
@@ -315,6 +338,32 @@ impl Default for AudioPlayer {
         }
         me
     }
+}
+
+fn pick_shuffle_index(filtered: &[usize], current: Option<usize>, counter: &mut u64) -> Option<usize> {
+    if filtered.is_empty() {
+        return None;
+    }
+    if filtered.len() == 1 {
+        return Some(filtered[0]);
+    }
+
+    // SplitMix64-like mixer for deterministic pseudo-randomness without extra deps.
+    *counter = counter.wrapping_add(0x9E3779B97F4A7C15);
+    let mut x = *counter;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D049BB133111EB);
+    x ^= x >> 31;
+
+    let mut idx = (x as usize) % filtered.len();
+    if let Some(ci) = current {
+        if filtered[idx] == ci {
+            idx = (idx + 1) % filtered.len();
+        }
+    }
+    Some(filtered[idx])
 }
 
 // Update function for iced 0.13 functional API
@@ -371,16 +420,22 @@ fn update(state: &mut AudioPlayer, message: Message) -> Task<Message> {
             match &mut state.audio {
                 Ok(engine) => {
                     if let Some(idx) = current_idx {
-                        if let Some(pos) = filtered.iter().position(|&x| x == idx) {
-                            if pos + 1 < filtered.len() {
-                                let target_idx = filtered[pos + 1];
-                                if let Some(file) = state.files.get(target_idx) {
-                                    state.selected = Some(target_idx);
-                                    if let Err(e) = engine.play_file(&file.path) {
-                                        state.status = Some(e);
-                                    } else {
-                                        state.status = Some(format!("Playing: {}", file.name));
-                                    }
+                        let target_idx = if state.shuffle {
+                            pick_shuffle_index(&filtered, Some(idx), &mut state.shuffle_counter)
+                        } else {
+                            filtered
+                                .iter()
+                                .position(|&x| x == idx)
+                                .and_then(|pos| filtered.get(pos + 1).copied())
+                        };
+
+                        if let Some(target_idx) = target_idx {
+                            if let Some(file) = state.files.get(target_idx) {
+                                state.selected = Some(target_idx);
+                                if let Err(e) = engine.play_file(&file.path) {
+                                    state.status = Some(e);
+                                } else {
+                                    state.status = Some(format!("Playing: {}", file.name));
                                 }
                             }
                         }
@@ -502,6 +557,14 @@ fn update(state: &mut AudioPlayer, message: Message) -> Task<Message> {
             }
         }
         Message::EqClose => { state.eq_visible = false; }
+        Message::ToggleShuffle => {
+            state.shuffle = !state.shuffle;
+            state.status = Some(format!("Shuffle: {}", if state.shuffle { "On" } else { "Off" }));
+        }
+        Message::ToggleRepeat => {
+            state.repeat = !state.repeat;
+            state.status = Some(format!("Repeat: {}", if state.repeat { "On" } else { "Off" }));
+        }
         Message::SearchChanged(q) => {
             state.search_query = q;
             // Optionally, maintain selection if still visible. If not visible, keep it unchanged.
@@ -547,22 +610,39 @@ fn update(state: &mut AudioPlayer, message: Message) -> Task<Message> {
                     // If playing and became empty => advance
                     if !sink.is_paused() && sink.empty() {
                         if let Some(idx) = current_idx {
-                            if let Some(pos) = filtered.iter().position(|&x| x == idx) {
-                                if pos + 1 < filtered.len() {
-                                    let target_idx = filtered[pos + 1];
-                                    if let Some(file) = state.files.get(target_idx) {
-                                        state.selected = Some(target_idx);
-                                        if let Err(e) = engine.play_file(&file.path) {
-                                            state.status = Some(e);
-                                        } else {
-                                            state.status = Some(format!("Playing: {}", file.name));
-                                        }
+                            if state.repeat {
+                                if let Some(file) = state.files.get(idx) {
+                                    if let Err(e) = engine.play_file(&file.path) {
+                                        state.status = Some(e);
+                                    } else {
+                                        state.status = Some(format!("Repeating: {}", file.name));
                                     }
-                                } else {
-                                    // Reached the end, stop and clear.
-                                    engine.stop();
-                                    state.status = Some("Playback finished.".into());
                                 }
+                                return Task::none();
+                            }
+
+                            let target_idx = if state.shuffle {
+                                pick_shuffle_index(&filtered, Some(idx), &mut state.shuffle_counter)
+                            } else {
+                                filtered
+                                    .iter()
+                                    .position(|&x| x == idx)
+                                    .and_then(|pos| filtered.get(pos + 1).copied())
+                            };
+
+                            if let Some(target_idx) = target_idx {
+                                if let Some(file) = state.files.get(target_idx) {
+                                    state.selected = Some(target_idx);
+                                    if let Err(e) = engine.play_file(&file.path) {
+                                        state.status = Some(e);
+                                    } else {
+                                        state.status = Some(format!("Playing: {}", file.name));
+                                    }
+                                }
+                            } else {
+                                // Reached the end, stop and clear.
+                                engine.stop();
+                                state.status = Some("Playback finished.".into());
                             }
                         }
                     }
@@ -588,7 +668,7 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
             .on_input(Message::SearchChanged)
             .padding(8)
             .width(Length::Fill),
-        Space::with_width(Length::Fixed(8.0)),
+        Space::new().width(Length::Fixed(8.0)),
         button("Clear").on_press(Message::SearchChanged(String::new()))
     ]
     .spacing(8)
@@ -652,7 +732,7 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
     // Determine availability of prev/next based on current selection
     let curr_idx = current_index(state).or(state.selected);
     let filtered = compute_filtered_indices(state);
-    let (can_prev, can_next) = if let Some(ci) = curr_idx {
+    let (can_prev, mut can_next) = if let Some(ci) = curr_idx {
         if let Some(pos) = filtered.iter().position(|&x| x == ci) {
             (pos > 0, pos + 1 < filtered.len())
         } else {
@@ -661,6 +741,11 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
     } else {
         (false, false)
     };
+
+    // In shuffle mode, "next" is always available if there's more than one track.
+    if state.shuffle {
+        can_next = curr_idx.is_some() && filtered.len() > 1;
+    }
 
     // Helper to make a round icon button with an SVG
     fn round_icon_button<'a, M: Clone + 'a>(svg_bytes: &'static [u8], on_press: Option<M>) -> iced::widget::Button<'a, M> {
@@ -683,6 +768,38 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
         b
     }
 
+    fn round_toggle_icon_button<'a, M: Clone + 'a>(
+        svg_bytes: &'static [u8],
+        is_on: bool,
+        on_press: Option<M>,
+    ) -> iced::widget::Button<'a, M> {
+        let handle = SvgHandle::from_memory(svg_bytes);
+        let svg_img = svg(handle).width(Length::Fixed(32.0)).height(Length::Fixed(32.0));
+        let content = container(svg_img)
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0))
+            .center_x(Length::Fixed(44.0))
+            .center_y(Length::Fixed(44.0));
+
+        let mut b = button(content)
+            .padding(0)
+            .style(move |theme, status| {
+                use iced::widget::button;
+                let mut s = button::secondary(theme, status);
+                s.border.radius = 22.0.into();
+                if is_on {
+                    let palette = theme.extended_palette();
+                    s.background = Some(iced::Background::from(palette.primary.strong.color));
+                }
+                s
+            });
+
+        if let Some(msg) = on_press {
+            b = b.on_press(msg);
+        }
+        b
+    }
+
     // Embed SVGs at compile-time for portability
     static PLAY_SVG: &[u8] = include_bytes!("../assets/play.svg");
     static PAUSE_SVG: &[u8] = include_bytes!("../assets/pause.svg");
@@ -692,6 +809,8 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
     static SUN_SVG: &[u8] = include_bytes!("../assets/sun.svg");
     static MOON_SVG: &[u8] = include_bytes!("../assets/moon.svg");
     static EQ_SVG: &[u8] = include_bytes!("../assets/eq.svg");
+    static SHUFFLE_SVG: &[u8] = include_bytes!("../assets/shuffle.svg");
+    static REPEAT_SVG: &[u8] = include_bytes!("../assets/repeat.svg");
 
     // Theme toggle button: show opposite of current theme
     let theme_btn = round_icon_button(if state.dark_mode { SUN_SVG } else { MOON_SVG }, Some(Message::ToggleTheme));
@@ -706,16 +825,23 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
 
     let stop_btn = round_icon_button(STOP_SVG, Some(Message::Stop));
 
+    let shuffle_btn = round_toggle_icon_button(SHUFFLE_SVG, state.shuffle, Some(Message::ToggleShuffle));
+    let repeat_btn = round_toggle_icon_button(REPEAT_SVG, state.repeat, Some(Message::ToggleRepeat));
+
     let controls = row![
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         prev_btn,
-        Space::with_width(Length::Fixed(12.0)),
+        Space::new().width(Length::Fixed(12.0)),
         play_btn,
-        Space::with_width(Length::Fixed(12.0)),
+        Space::new().width(Length::Fixed(12.0)),
         next_btn,
-        Space::with_width(Length::Fixed(20.0)),
+        Space::new().width(Length::Fixed(16.0)),
+        shuffle_btn,
+        Space::new().width(Length::Fixed(10.0)),
+        repeat_btn,
+        Space::new().width(Length::Fixed(16.0)),
         stop_btn,
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
     ]
     .spacing(8)
     .align_y(iced::alignment::Vertical::Center)
@@ -724,13 +850,13 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
     let eq_btn = round_icon_button(EQ_SVG, Some(Message::ToggleEq));
     let header = row![
         text("Rust Audio Player").size(22),
-        Space::with_width(Length::FillPortion(1)),
+        Space::new().width(Length::FillPortion(1)),
         theme_btn,
-        Space::with_width(Length::Fixed(8.0)),
+        Space::new().width(Length::Fixed(8.0)),
         eq_btn,
-        Space::with_width(Length::Fixed(8.0)),
+        Space::new().width(Length::Fixed(8.0)),
         button("Choose Folder").on_press(Message::ChooseFolder),
-        Space::with_width(Length::Fixed(12.0)),
+        Space::new().width(Length::Fixed(12.0)),
         text(state.folder_display()).size(16)
     ]
     .spacing(8)
@@ -761,7 +887,7 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
         slider(0.0..=1.0, 0.0, |_| Message::None).width(Length::Fill)
     };
 
-    let progress_row = row![seek_bar, Space::with_width(Length::Fixed(8.0)), text(time_text)]
+    let progress_row = row![seek_bar, Space::new().width(Length::Fixed(8.0)), text(time_text)]
         .spacing(8)
         .width(Length::Fill);
 
@@ -809,11 +935,18 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
             .width(Length::Fixed(160.0));
             sliders = sliders.push(s);
         }
+
+        // On small windows, the EQ bands would previously get clipped.
+        // Wrap them in a horizontal scroll container so they're always reachable.
+        let sliders = scrollable(sliders.spacing(10))
+            .direction(iced::widget::scrollable::Direction::Horizontal(Default::default()))
+            .width(Length::Fill);
+
         Some(container(
             column![
-                row![text("Equalizer").size(18), Space::with_width(Length::Fill), button("Close").on_press(Message::EqClose)],
-                Space::with_height(8),
-                sliders.spacing(10)
+                row![text("Equalizer").size(18), Space::new().width(Length::Fill), button("Close").on_press(Message::EqClose)],
+                Space::new().height(8),
+                sliders
             ]
             .spacing(8)
             .padding(8)
@@ -823,20 +956,20 @@ fn view(state: &AudioPlayer) -> Element<'_, Message> {
 
     let content_col = column![
         header,
-        Space::with_height(8),
+        Space::new().height(8),
         controls,
-        Space::with_height(8),
+        Space::new().height(8),
         progress_row,
-        Space::with_height(8),
-    if let Some(eq) = eq_popup { eq } else { container(Space::with_height(0)).into() },
-        Space::with_height(8),
+        Space::new().height(8),
+    if let Some(eq) = eq_popup { eq } else { container(Space::new().height(0)).into() },
+        Space::new().height(8),
         search_bar,
-        Space::with_height(8),
+        Space::new().height(8),
         container(files_list)
             .height(Length::Fill)
             .width(Length::Fill)
             .padding(4),
-        Space::with_height(8),
+        Space::new().height(8),
         status_line
     ]
     .padding(16)

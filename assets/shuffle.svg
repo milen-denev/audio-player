@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+	<circle cx="12" cy="12" r="12" fill="#3b82f6"/>
+	<g fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+		<!-- upper path -->
+		<path d="M4 7h3c1 0 2 .4 2.8 1.1l2.4 2.6"/>
+		<!-- lower path -->
+		<path d="M4 17h3c1 0 2-.4 2.8-1.1l7.2-7.6"/>
+		<!-- upper arrowhead (chevron) -->
+		<path d="M20 6l-3 3"/>
+		<path d="M20 6l-3-3"/>
+		<!-- lower arrowhead (chevron) -->
+		<path d="M20 18l-3 3"/>
+		<path d="M20 18l-3-3"/>
+	</g>
+</svg>
